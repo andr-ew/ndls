@@ -1,3 +1,5 @@
+--TODO: split each block into a separate function; add "add_all" function
+
 local function ampdb(amp) return math.log(amp, 10) * 20.0 end
 local function dbamp(db) return 10.0^(db*0.05) end
 
@@ -13,8 +15,9 @@ local function volt_amp(volt, db0val)
     return amp
 end
 
--- add metaparams
-do
+local p = {}
+
+function p.add_metaparams()
     mparams:add{
         id = 'lvl',
         type = 'control', 
@@ -196,11 +199,7 @@ do
         default_scope = 'track', hidden = true,
         scope_id = 'rate_scope',
         action = function(i, v)
-            local slew = v
-            if slew ~= sc.slewmx[i].slew then
-                sc.slewmx[i].slew = slew
-                sc.slew(i, slew)
-            end
+            sc.slewmx:set(i, v)
         end
     }
 
@@ -246,8 +245,7 @@ do
     end
 end
 
--- add other track params
-do
+function p.add_track_params()
     params:add_separator('params_sep', 'track params')
 
     params:add_group('gain', tracks)
@@ -323,6 +321,9 @@ do
                 crops.dirty.screen = true
             end
         }
+        --TODO: recall the overdub state in the save file instead. but for now this be fine
+        params:set_save('rec '..i, false)
+
         params:add {
             name = 'play', id = 'play '..i,
             type = 'binary', behavior = 'toggle', 
@@ -359,6 +360,26 @@ do
 
     end
 
+    params:add_group('playback', (1 + 1) * tracks)
+    for i = 1, voices do
+        params:add_separator('params_playback_track_'..i, 'track '..i)
+
+        do
+            local id = 'glide enable '..i
+            patcher.add_destination_and_param{
+                name = 'glide enable', id = id,
+                type = 'binary', behavior = 'toggle', default = 1,
+                action = function(v)
+                    sc.slewmx[i].glide = v>0; sc.slewmx:update(i)
+
+                    crops.dirty.arc = true
+                    crops.dirty.screen = true
+                    crops.dirty.grid = true
+                end
+            }
+        end
+    end
+
     params:add_group('buffer & presets', (1 + buffers + 1) * tracks)
     for i = 1, voices do
         params:add_separator('params_b&p_track_'..i, 'track '..i)
@@ -393,20 +414,16 @@ do
         end
     end
     
-    params:add_group('send & return', (2 + 1) * tracks)
+    params:add_group('send & return', (4 + 1) * tracks)
     for i = 1, voices do
         params:add_separator('params_s&r_track_'..i, 'track '..i)
 
         params:add{
             name = 'send', id = 'send '..i,
             type = 'binary', behavior = 'toggle', default = 1,
-            action = function(v) 
+            action = function(v)
                 sc.sendmx[i].send = v; sc.sendmx:update() 
 
-                -- if v > 0 and params:get('return '..i) > 0 then
-                --     sc.sendmx[i].ret = 0; sc.sendmx:update() 
-                --     params:set('return '..i, 0, true)
-                -- end
                 crops.dirty.grid = true
             end
         }
@@ -416,18 +433,31 @@ do
             action = function(v) 
                 sc.sendmx[i].ret = v; sc.sendmx:update()
 
-                -- if v > 0 and params:get('send '..i) > 0 then
-                --     sc.sendmx[i].send = 0; sc.sendmx:update() 
-                --     params:set('send '..i, 0, true)
-                -- end
+                crops.dirty.grid = true
+            end
+        }
+        params:add{
+            name = 'exclusive send', id = 'exclusive send '..i,
+            type = 'binary', behavior = 'toggle', default = 0,
+            action = function(v) 
+                sc.lvlmx[i].ex_send = v; sc.lvlmx:update(i)
+
+                crops.dirty.grid = true
+            end
+        }
+        params:add{
+            name = 'exclusive return', id = 'exclusive return '..i,
+            type = 'binary', behavior = 'toggle', default = 0,
+            action = function(v) 
+                sc.inmx[i].ex_ret = v; sc.inmx:update(i)
+
                 crops.dirty.grid = true
             end
         }
     end
 end
 
--- add metaparam options
-do
+function p.add_metaparam_options()
     params:add_separator('metaparam options')
 
     do
@@ -553,12 +583,10 @@ do
     --TODO: slew group
 end
 
--- add softcut options
-do
+function p.add_softcut_options()
     params:add_separator('softcut options')
 
-    --TODO: input routing per-voice 🧠
-    local ir_op = { 'left', 'right' }
+    local ir_op = { 'left', 'right', 'mix' }
 
     params:add_group('input routing', voices)
     for i = 1,voices do 
@@ -566,7 +594,7 @@ do
             type = 'option', id = 'input_routing_'..i, name = 'track '..i,
             options = ir_op,
             action = function(v)
-                sc.inmx.route = ir_op[v]
+                sc.inmx[i].route = ir_op[v]
                 sc.inmx:update(i)
             end,
             allow_pmap = false,
@@ -594,6 +622,17 @@ do
             end
         end
     }
+    params:add{
+        type='control', id='fade',
+        controlspec = cs.def { 
+            default = 0.07, min = 0.0025, quantum = 1/100/10, step = 0, max = 0.5 
+        },
+        action = function(v)
+            for i = 1,tracks do
+                softcut.fade_time(i, v)
+            end
+        end
+    }
     
     params:add{
         type = 'control', id = 'min buffer size',
@@ -612,14 +651,14 @@ do
     --TODO: rate glide enable/disable
 end
 
---add LFO params
-for i = 1,2 do
-    params:add_separator('lfo '..i)
-    mod_src.lfos[i]:add_params('lfo_'..i)
+function p.add_lfo_params()
+    for i = 1,2 do
+        params:add_separator('lfo '..i)
+        mod_src.lfos[i]:add_params('lfo_'..i)
+    end
 end
 
---add source & destination params
-do
+function p.add_patcher_params()
     params:add_separator('modulation')
 
     -- for i = 1,2 do
@@ -656,8 +695,7 @@ do
 end
 
 
---add pset params
-do
+function p.add_pset_params()
     params:add_separator('PSET options')
 
     params:add{
@@ -712,4 +750,12 @@ do
     }
 end
 
-return params_read, params_bang
+function p.add_audio_params()
+    p.add_metaparams()
+    p.add_track_params()
+    p.add_metaparam_options()
+    p.add_softcut_options()
+    p.add_lfo_params()
+end
+
+return p
